@@ -816,6 +816,8 @@ def get_email_and_token(api_key=None):
         return yyds_get_email_and_token(api_key=api_key, jwt=get_yyds_jwt())
     if provider == "cloudmail":
         return cloudmail_get_email_and_token()
+    if provider == "tempmail":
+        return tempmail_get_email_and_token()
     if provider == "cloudflare":
         api_base = get_cloudflare_api_base()
         if not api_base:
@@ -924,6 +926,14 @@ def get_oai_code(
             email,
             timeout=timeout,
             poll_interval=poll_interval,
+            log_callback=log_callback,
+            cancel_callback=cancel_callback,
+            resend_callback=resend_callback,
+        )
+    if provider == "tempmail":
+        return tempmail_get_oai_code(
+            dev_token,
+            email,
             log_callback=log_callback,
             cancel_callback=cancel_callback,
             resend_callback=resend_callback,
@@ -1277,4 +1287,223 @@ class CloudflareMailClient:
                 html_value = [html_value]
             if isinstance(html_value, list):
                 parts.extend(re.sub(r"<[^>]+>", " ", item) for item in html_value if isinstance(item, str))
-        return subject, "\n".join(parts)
+
+
+# ============================================================================
+# Temp Mail Worker (vwh) - Public API
+# API: https://api.driftz.net or https://api.barid.site
+# Docs: https://github.com/vwh/temp-mail
+# ============================================================================
+
+TEMPMAIL_API_BASE = "https://api.driftz.net"
+_tempmail_domains_cache = []
+_tempmail_domain_index = 0
+
+
+def tempmail_get_api_base():
+    """获取 Temp Mail Worker API 基础地址"""
+    return str(config.get("tempmail_api_base", TEMPMAIL_API_BASE) or TEMPMAIL_API_BASE).rstrip("/")
+
+
+def tempmail_get_domains(log_callback=None):
+    """获取可用域名列表（带缓存）"""
+    global _tempmail_domains_cache
+    if _tempmail_domains_cache:
+        return _tempmail_domains_cache
+    
+    api_base = tempmail_get_api_base()
+    try:
+        resp = requests.get(f"{api_base}/domains", timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("success") and data.get("result"):
+            domains = data["result"].get("public", [])
+            _tempmail_domains_cache = domains
+            if log_callback:
+                log_callback(f"[Debug] Temp Mail Worker 可用域名数: {len(domains)}")
+            return domains
+    except Exception as exc:
+        if log_callback:
+            log_callback(f"[!] Temp Mail Worker 获取域名失败: {exc}")
+    
+    # Fallback domains - prioritize manornewtech.org which is known to work with xAI
+    return ["manornewtech.org", "driftz.net", "vwh.sh"]
+
+
+def tempmail_next_domain():
+    """轮换选择域名，优先使用已知可用的域名"""
+    global _tempmail_domain_index
+    domains = tempmail_get_domains()
+    if not domains:
+        return "manornewtech.org"
+    
+    # 优先使用 temp 列表中的域名（已知可被 xAI 接受）
+    temp_domains = [d for d in domains if d in ["manornewtech.org", "bbjbinin.mn"]]
+    if temp_domains:
+        domain = temp_domains[_tempmail_domain_index % len(temp_domains)]
+        _tempmail_domain_index += 1
+        return domain
+    
+    # Fallback 到所有域名
+    domain = domains[_tempmail_domain_index % len(domains)]
+    _tempmail_domain_index += 1
+    return domain
+
+
+def tempmail_generate_username():
+    """生成随机用户名"""
+    length = secrets.randbelow(8) + 6  # 6-13 characters
+    chars = string.ascii_lowercase + string.digits
+    return ''.join(secrets.choice(chars) for _ in range(length))
+
+
+def tempmail_create_email(log_callback=None):
+    """创建临时邮箱地址"""
+    username = tempmail_generate_username()
+    domain = tempmail_next_domain()
+    email = f"{username}@{domain}"
+    
+    # Temp Mail Worker 自动创建邮箱，无需单独调用
+    # 首次查询 /emails/{address} 即创建
+    api_base = tempmail_get_api_base()
+    try:
+        resp = requests.get(f"{api_base}/emails/{email}", timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+        
+        if data.get("success"):
+            if log_callback:
+                log_callback(f"[Debug] Temp Mail Worker 邮箱已创建: {email}")
+            # 使用邮箱地址作为 token（无需额外 token）
+            return email, email
+        else:
+            raise Exception(f"Temp Mail Worker 创建邮箱失败: {data.get('error', 'Unknown')}")
+    except Exception as exc:
+        if log_callback:
+            log_callback(f"[!] Temp Mail Worker 创建邮箱异常: {exc}")
+        raise
+
+
+def tempmail_get_messages(email, dev_token, timeout=180, poll_interval=5, log_callback=None, cancel_callback=None):
+    """轮询获取邮件并提取验证码"""
+    
+    def _sleep_with_cancel(seconds, cancel_cb=None):
+        deadline = time.time() + max(seconds, 0)
+        while True:
+            if cancel_cb and cancel_cb():
+                raise RuntimeError("任务已取消")
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return
+            time.sleep(min(0.2, remaining))
+    
+    api_base = tempmail_get_api_base()
+    deadline = time.time() + timeout
+    last_msg_count = 0
+    started = time.time()
+    
+    while time.time() < deadline:
+        if cancel_callback and cancel_callback():
+            raise RuntimeError("任务已取消")
+        
+        try:
+            # 获取收件箱
+            resp = requests.get(f"{api_base}/inbox/{email}", timeout=10)
+            
+            if resp.status_code == 404:
+                # 邮箱不存在或无邮件，继续等待
+                elapsed = int(time.time() - started)
+                if log_callback and elapsed % 15 == 0:
+                    log_callback(f"[Debug] Temp Mail Worker 等待邮件中... {elapsed}s")
+                _sleep_with_cancel(poll_interval, cancel_callback)
+                continue
+            
+            resp.raise_for_status()
+            data = resp.json()
+            
+            if not data.get("success"):
+                _sleep_with_cancel(poll_interval, cancel_callback)
+                continue
+            
+            result = data.get("result", {})
+            items = result.get("items", []) if isinstance(result, dict) else []
+            
+            if not items:
+                elapsed = int(time.time() - started)
+                if log_callback and elapsed % 15 == 0:
+                    log_callback(f"[Debug] Temp Mail Worker 收件箱为空... {elapsed}s")
+                _sleep_with_cancel(poll_interval, cancel_callback)
+                continue
+            
+            # 有新邮件
+            if len(items) > last_msg_count:
+                last_msg_count = len(items)
+                if log_callback:
+                    log_callback(f"[Debug] Temp Mail Worker 收到 {len(items)} 封邮件")
+                
+                # 检查最新邮件
+                latest_msg = items[-1]  # 假设最新的在最后
+                subject = str(latest_msg.get("subject", "") or "")
+                
+                # 提取邮件正文
+                body_parts = []
+                for key in ("text", "body", "content", "snippet"):
+                    value = latest_msg.get(key)
+                    if isinstance(value, str) and value.strip():
+                        body_parts.append(value)
+                
+                # 处理 HTML
+                html = latest_msg.get("html", "")
+                if isinstance(html, str) and html.strip():
+                    body_parts.append(re.sub(r"<[^>]+>", " ", html))
+                
+                combined_body = "\n".join(body_parts)
+                
+                if log_callback:
+                    log_callback(f"[Debug] Temp Mail Worker 邮件主题: {subject[:50]}")
+                
+                # 提取验证码
+                code = extract_verification_code(combined_body, subject)
+                if code:
+                    if log_callback:
+                        log_callback(f"[*] Temp Mail Worker 提取到验证码: {code}")
+                    return code
+                else:
+                    if log_callback:
+                        log_callback("[Debug] Temp Mail Worker 未提取到验证码，继续等待")
+            
+            _sleep_with_cancel(poll_interval, cancel_callback)
+            
+        except requests.exceptions.Timeout:
+            if log_callback:
+                log_callback("[Debug] Temp Mail Worker 请求超时，重试中...")
+            _sleep_with_cancel(poll_interval, cancel_callback)
+        except Exception as exc:
+            if log_callback:
+                log_callback(f"[!] Temp Mail Worker 获取邮件异常: {exc}")
+            _sleep_with_cancel(poll_interval, cancel_callback)
+    
+    raise VerificationCodeUnavailable(f"Temp Mail Worker 在 {timeout}s 内未收到验证码邮件")
+
+
+def tempmail_get_email_and_token(log_callback=None, cancel_callback=None):
+    """创建邮箱并返回 (email, token)"""
+    try:
+        email, token = tempmail_create_email(log_callback=log_callback)
+        return email, token
+    except Exception as exc:
+        if log_callback:
+            log_callback(f"[!] Temp Mail Worker 创建邮箱失败: {exc}")
+        raise
+
+
+def tempmail_get_oai_code(dev_token, email, log_callback=None, cancel_callback=None, resend_callback=None):
+    """获取 xAI 验证码（主入口函数）"""
+    return tempmail_get_messages(
+        email=email,
+        dev_token=dev_token,
+        timeout=180,
+        poll_interval=5,
+        log_callback=log_callback,
+        cancel_callback=cancel_callback,
+    )
